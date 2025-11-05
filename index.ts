@@ -2,7 +2,7 @@ import * as fs from "fs";
 import { ChromaClient, type Collection, type EmbeddingFunction } from "chromadb";
 
 // Загрузка твоих данных, мудила
-const parsedData = JSON.parse(fs.readFileSync("erp_dataset.json", "utf8"));
+const parsedData = JSON.parse(fs.readFileSync("spa_parsed_data.json", "utf8"));
 
 // Кастомная BGE-M3 Embedding функция для Chroma
 class BGEM3EmbeddingFunction implements EmbeddingFunction {
@@ -374,16 +374,60 @@ ${context}
 
 // Профессиональная функция анализа с RAG
 export async function professionalAnalyzeData(question: string): Promise<string> {
-  // Сначала проверяем, есть ли сохраненный ответ на похожий вопрос
+  // Сначала проверяем, есть ли исправление для похожего вопроса
+  const correction = await findCorrection(question);
+  if (correction) {
+    console.log("🔧 Найдено исправление пользователя, используем улучшенный ответ");
+    return correction.improved_answer;
+  }
+  
+  // Потом проверяем, есть ли сохраненный ответ на похожий вопрос
   const savedAnswer = await findSavedAnswer(question);
   if (savedAnswer) {
     console.log("🎯 Используем сохраненный ответ из базы понравившихся ответов");
     return savedAnswer;
   }
   
-  // Если нет сохраненного ответа, используем RAG
-  console.log("🔍 Сохраненного ответа не найдено, используем RAG поиск");
-  return await professionalRAGTool.func(question);
+  // Если нет ни исправления, ни сохраненного ответа, используем RAG
+  console.log("🔍 Используем RAG поиск для нового вопроса");
+  
+  // Получаем ответ от RAG
+  const ragAnswer = await professionalRAGTool.func(question);
+  
+  // Проверяем, есть ли исправление для этого конкретного типа вопроса
+  // и улучшаем RAG-ответ с учетом предыдущих ошибок
+  const anyCorrection = await findCorrection(question);
+  if (anyCorrection) {
+    console.log("⚠️ Для похожого вопроса было исправление, улучшаем ответ");
+    
+    // Получаем базовый RAG-ответ
+    const baseAnswer = await professionalRAGTool.func(question);
+    
+    // Улучшенный промпт с учетом предыдущих ошибок и RAG-контекста
+    const improvedPrompt = `Ты профессиональный ИИ-аналитик ERP системы Mirasoft.
+
+ВАЖНО: Для похожего вопроса пользователь ранее корректировал ответ ИИ.
+
+ИСХОДНЫЙ ВОПРОС: ${question}
+
+БАЗОВЫЙ ОТВЕТ ИЗ RAG: ${baseAnswer}
+
+ПРЕДЫДУЩИЙ ОТВЕТ ИИ: ${anyCorrection.original_answer}
+УЛУЧШЕННЫЙ ОТВЕТ: ${anyCorrection.improved_answer}
+
+ЗАДАЧА: 
+1. Объедини информацию из RAG с исправлением пользователя
+2. Дай полный, точный и профессиональный ответ
+3. Избегай ошибок из предыдущего неверного ответа
+4. Используй структурированный формат
+5. Отвечай ТОЛЬКО на русском языке
+
+ИТОГОВЫЙ ОТВЕТ:`;
+    
+    return await callOllama(improvedPrompt);
+  }
+  
+  return ragAnswer;
 }
 
 // Флаг инициализации системы
@@ -423,6 +467,42 @@ export async function saveAnswer(question: string, answer: string) {
   console.log(`💾 Сохранен ответ для вопроса: "${question}"`);
 }
 
+// Поиск исправления для похожего вопроса
+async function findCorrection(question: string): Promise<{improved_answer: string, original_answer: string} | null> {
+  try {
+    const client = new ChromaClient({ path: "http://localhost:8000" });
+    const embeddingFunction = new BGEM3EmbeddingFunction();
+    
+    const correctionsCollection = await client.getOrCreateCollection({
+      name: "user_corrections",
+      embeddingFunction: embeddingFunction
+    });
+    
+    const results = await correctionsCollection.query({
+      queryTexts: [question],
+      nResults: 1,
+      include: ["metadatas", "distances"]
+    });
+    
+    if (results.metadatas && results.metadatas[0] && results.metadatas[0][0]) {
+      const distance = results.distances?.[0]?.[0];
+      // Если distance < 0.25, считаем вопросы очень похожими для исправления
+      if (distance !== undefined && distance !== null && distance < 0.25) {
+        const metadata = results.metadatas[0][0] as any;
+        console.log(`🔧 Найдено исправление для похожего вопроса (distance: ${distance.toFixed(3)})`);
+        return {
+          improved_answer: metadata.improved_answer,
+          original_answer: metadata.original_answer
+        };
+      }
+    }
+  } catch (error) {
+    console.error("Ошибка при поиске исправления:", error);
+  }
+  
+  return null;
+}
+
 // Поиск похожего сохраненного ответа
 async function findSavedAnswer(question: string): Promise<string | null> {
   try {
@@ -458,6 +538,144 @@ export async function analyzeData(question: string): Promise<string> {
     systemInitialized = true;
   }
   return await professionalAnalyzeData(question);
+}
+
+// Функция для улучшения и форматирования пользовательского ответа
+async function improveUserAnswer(question: string, originalAnswer: string, userInput: string): Promise<string> {
+  console.log(`🤖 Анализируем и улучшаем ответ пользователя...`);
+  
+  const userInputLower = userInput.toLowerCase();
+  
+  // Определяем тип обратной связи
+  const isDополнение = userInputLower.includes('дополнение') || 
+                      userInputLower.includes('к дополнению') ||
+                      userInputLower.includes('дополнением') ||
+                      userInputLower.includes('также') ||
+                      userInputLower.includes('еще') ||
+                      userInputLower.includes('можно добавить') ||
+                      userInputLower.includes('дополнить') ||
+                      userInputLower.includes('плюс') ||
+                      userInputLower.includes('добавить') ||
+                      userInputLower.includes('добавлю') ||
+                      userInputLower.includes('дополню') ||
+                      userInputLower.startsWith('к дополнению');
+
+  // Очищаем исходный ответ от мета-информации
+  const cleanOriginalAnswer = originalAnswer
+    .replace(/\(Страница: [^)]+\)/gi, '')
+    .replace(/---[\s\S]*/gi, '')
+    .replace(/\n---\n[\s\S]*/gi, '')
+    .trim();
+
+  let improvedAnswer;
+
+  if (isDополнение) {
+    console.log(`➕ Обнаружено ДОПОЛНЕНИЕ - объединяем с исходным ответом`);
+    
+    // Очищаем дополнение от неформальных фраз
+    let cleanAddition = userInput
+      .replace(/это можно сказать дополнение к твоему ответу/gi, '')
+      .replace(/к дополнению,?\s*/gi, '')
+      .replace(/можно дополнить/gi, '')
+      .replace(/также можно/gi, '')
+      .replace(/еще можно/gi, '')
+      .replace(/твой ответ/gi, '')
+      .replace(/дополнение к ответу/gi, '')
+      .replace(/дополнение/gi, '')
+      .replace(/^[,.\s]+/g, '') // Убираем знаки препинания в начале
+      .replace(/\s+/g, ' ')
+      .trim();
+    
+    // Делаем первую букву заглавной
+    if (cleanAddition) {
+      cleanAddition = cleanAddition.charAt(0).toUpperCase() + cleanAddition.slice(1);
+    }
+    
+    improvedAnswer = `${cleanOriginalAnswer}\n\n${cleanAddition}`;
+    console.log(`✅ ДОПОЛНЕНИЕ: Объединили исходный ответ с дополнением пользователя`);
+    
+  } else {
+    console.log(`� Обнаружено ИСПРАВЛЕНИЕ - заменяем ответ`);
+    
+    // Очищаем исправление от неформальных выражений
+    improvedAnswer = userInput
+      .replace(/на самом деле/gi, '')
+      .replace(/правильно будет/gi, '')
+      .replace(/нет, /gi, '')
+      .replace(/неправильно,/gi, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    
+    // Делаем первую букву заглавной
+    if (improvedAnswer) {
+      improvedAnswer = improvedAnswer.charAt(0).toUpperCase() + improvedAnswer.slice(1);
+    }
+    
+    console.log(`✅ ИСПРАВЛЕНИЕ: Заменили ответ на исправление пользователя`);
+  }
+  
+  // Финальная очистка и форматирование
+  improvedAnswer = improvedAnswer
+    .replace(/\n{3,}/g, '\n\n')
+    .replace(/\s+\./g, '.')
+    .replace(/\s+,/g, ',')
+    .trim();
+  
+  console.log(`📝 Исходный ответ ИИ: ${originalAnswer.substring(0, 80)}...`);
+  console.log(`🎯 Ввод пользователя: ${userInput.substring(0, 80)}...`);
+  console.log(`✨ Итоговый ответ: ${improvedAnswer.substring(0, 80)}...`);
+  
+  return improvedAnswer;
+}
+
+export async function upgradeDatabaseUsingFeedback(question: string, originalAnswer: string, userInput: string): Promise<void> {
+  console.log(`🛠 Обработка обратной связи для вопроса: "${question}"`);
+  
+  try {
+    // Улучшаем и форматируем ответ пользователя
+    const improvedAnswer = await improveUserAnswer(question, originalAnswer, userInput);
+    
+    const client = new ChromaClient({ path: "http://localhost:8000" });
+    const embeddingFunction = new BGEM3EmbeddingFunction();
+    
+    // Создаем или получаем коллекцию для сохранения исправлений
+    const correctionsCollection = await client.getOrCreateCollection({
+      name: "user_corrections",
+      embeddingFunction: embeddingFunction,
+      metadata: {
+        description: "Коллекция пользовательских исправлений неверных ответов ИИ"
+      }
+    });
+    
+    const timestamp = Date.now();
+    
+    // Сохраняем исправление с улучшенным ответом
+    await correctionsCollection.add({
+      ids: [`correction_${timestamp}`],
+      documents: [question], // Вопрос как документ для поиска
+      metadatas: [{
+        question: question,
+        original_answer: originalAnswer,
+        improved_answer: improvedAnswer, // Используем улучшенный ответ
+        original_user_input: userInput, // Сохраняем оригинал для истории
+        timestamp: timestamp,
+        created_at: new Date().toISOString()
+      }]
+    });
+    
+    console.log(`✅ Сохранено исправление: вопрос "${question}"`);
+    console.log(`📤 Исходный ответ ИИ: ${originalAnswer.substring(0, 100)}...`);
+    console.log(`📝 Ввод пользователя: ${userInput.substring(0, 100)}...`);
+    console.log(`✨ Улучшенный ответ: ${improvedAnswer.substring(0, 100)}...`);
+    
+    // Также сохраняем улучшенный ответ в коллекцию понравившихся ответов
+    await saveAnswer(question, improvedAnswer);
+    console.log(`💾 Улучшенный ответ сохранен в коллекцию понравившихся ответов`);
+    
+  } catch (error) {
+    console.error("❌ Ошибка при сохранении исправления:", error);
+    throw error;
+  }
 }
 
 // Главная функция для демонстрации профессиональной работы
